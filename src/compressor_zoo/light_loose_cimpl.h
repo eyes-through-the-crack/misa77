@@ -16,7 +16,7 @@
 
 namespace misa77
 {
-    namespace loose_detail
+    namespace light_loose_detail
     {
         using namespace light;
 
@@ -71,18 +71,18 @@ namespace misa77
         inline constexpr int64_t regime_cap = 64;
         inline constexpr int64_t regime_threshold = 32;
 
-    } // namespace loose_detail
+    } // namespace light_loose_detail
 
     // Returns number of bytes written to `dst`, and 0 on failure.
     // `isa_lib` is ISA-dependent.
     template <class isa_lib>
-    uint64_t loose_compress_impl(const uint8_t* __restrict src,
-                                 uint64_t src_size,
-                                 uint8_t* __restrict dst,
-                                 uint64_t dst_cap)
+    uint64_t light_loose_cimpl(const uint8_t* __restrict src,
+                               uint64_t src_size,
+                               uint8_t* __restrict dst,
+                               uint64_t dst_cap)
     {
         using namespace light;
-        using namespace loose_detail;
+        using namespace light_loose_detail;
 
         static_assert(max_match_len >= 32);
 

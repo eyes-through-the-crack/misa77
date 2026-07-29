@@ -17,17 +17,15 @@
 
 namespace misa77
 {
-    namespace heavy_detail
+    namespace light_optimal_detail
     {
-        using namespace heavy;
+        using namespace light;
 
-        // 2 MB blocks
-        constexpr uint64_t block_size = uint64_t(1) << 21;
+        // 384 KB blocks, empirically derived.
+        constexpr uint64_t block_size = uint64_t(3) << 17;
 
         // segments can extend past block boundaries
         constexpr uint64_t pad_len = max_match_len + 1;
-
-        constexpr float cond_flag_thresh = 0.14f;
 
         constexpr uint64_t dp_inf = std::numeric_limits<uint64_t>::max();
 
@@ -37,7 +35,8 @@ namespace misa77
             return run < lit_lim ? 0 : 1 + (run - lit_lim) / 255;
         }
 
-        // 3-level bitset that maintains the positions of the alive suffixes inside the match window
+        // 3-level bitset that maintains the positions of the alive suffixes inside the match
+        // window
         struct liveset
         {
             std::vector<uint64_t> l0, l1, l2;
@@ -135,20 +134,20 @@ namespace misa77
                 return -1;
             }
         };
-    } // namespace heavy_detail
+    } // namespace light_optimal_detail
 
     // Returns number of bytes written to `dst`, and 0 on failure.
     // `isa_lib` is ISA-dependent.
     template <class isa_lib>
-    uint64_t heavy_compress_impl(const uint8_t* __restrict src,
+    uint64_t light_optimal_cimpl(const uint8_t* __restrict src,
                                  uint64_t src_size,
                                  uint8_t* __restrict dst,
                                  uint64_t dst_cap)
     {
-        using namespace heavy;
-        using namespace heavy_detail;
+        using namespace light;
+        using namespace light_optimal_detail;
 
-        if (compress_bound(src_size, config(config::heavy_lb)) > dst_cap)
+        if (compress_bound(src_size, config()) > dst_cap)
             return 0;
 
         auto lcp_long = [&](const uint8_t* a, const uint8_t* b, uint32_t max_len) -> uint32_t
@@ -173,7 +172,8 @@ namespace misa77
         // We've written to `[drpos, dst_cap)` at any given point of time
         uint64_t drpos = dst_cap;
 
-        storeu8(dst, src_size | (uint64_t(1) << (format_bit + 56)));
+        // The top byte stays clear, which is what marks the stream as light
+        storeu8(dst, src_size);
         dlpos += 8;
 
         if (src_size <= small_lim)
@@ -193,19 +193,14 @@ namespace misa77
         // Beginning of the pending literal window
         uint64_t lit = 0;
 
-        // Token stats for the conditional-decode bit
-        uint64_t tokens = 0;
-        uint64_t long_matches = 0;
-
-        // `match_len` is always an exact codebook length here (the DP relaxes only those)
         auto emit_token = [&](uint64_t match_start, uint32_t match_len, uint32_t match_dis)
         {
             uint64_t lit_len = match_start - lit;
             uint32_t lrem = lit_len < lit_lim ? uint32_t(lit_len) : uint32_t(lit_lim);
-            uint32_t code = LUT.code_floor[match_len];
-            uint32_t tok = uint32_t((match_dis - min_dis) & dis_mask) | (code << 20) | (lrem << 26);
-            storeu4(dst + dlpos, tok);
-            dlpos += 4;
+            dst[dlpos] = uint8_t((lrem << 5) | (match_len - min_match_len + 1));
+            ++dlpos;
+            storeu2(dst + dlpos, uint16_t(match_dis - min_dis));
+            dlpos += 2;
             if (lrem == lit_lim)
             {
                 uint64_t e = lit_len - lit_lim;
@@ -221,8 +216,6 @@ namespace misa77
                 drpos -= lit_len;
                 memcpy(dst + drpos, src + lit, lit_len);
             }
-            ++tokens;
-            long_matches += uint64_t(match_len > vector_width);
             lit = match_start + match_len;
         };
 
@@ -328,7 +321,7 @@ namespace misa77
                         const uint64_t room = src_size - (p + limit);
                         const uint32_t ext = lcp_long(src + p + limit,
                                                       src + (p - best_dis) + limit,
-                                                      uint32_t(std::min<uint64_t>(room, ndis)));
+                                                      uint32_t(std::min<uint64_t>(room, dis_lim)));
                         carry_len = uint64_t(limit) + ext - 1;
                         carry_dis = best_dis;
                     }
@@ -376,11 +369,12 @@ namespace misa77
                 const uint32_t lmax = i < blen ? max_len[i] : 0;
                 if (lmax >= min_match_len)
                 {
-                    const uint64_t c = g_cost + 4;
-                    const uint32_t top_code = LUT.code_floor[lmax];
-                    for (uint32_t code = 1; code <= top_code; ++code)
+                    // Every token is 3 bytes regardless of length, and every length up to
+                    // `lmax` is representable, so these are `lmax - min_match_len + 1` edges
+                    // of equal weight
+                    const uint64_t c = g_cost + 3;
+                    for (uint32_t len = min_match_len; len <= lmax; ++len)
                     {
-                        const uint32_t len = LUT.len_of[code];
                         const uint64_t q = i + len;
                         if (c < dp[q])
                         {
@@ -446,10 +440,6 @@ namespace misa77
         storeu8(dst + literal_suffix_pos, literal_suffix_cnt);
         memcpy(dst + dlpos, src + lit, literal_suffix_cnt);
         dlpos += literal_suffix_cnt;
-
-        bool cond = float(long_matches) < cond_flag_thresh * float(tokens);
-        uint64_t flags = (uint64_t(1) << format_bit) | (uint64_t(cond) << cond_bit);
-        storeu8(dst, src_size | (flags << 56));
 
         return dlpos;
     }

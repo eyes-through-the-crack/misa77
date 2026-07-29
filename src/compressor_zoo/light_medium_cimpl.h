@@ -16,7 +16,7 @@
 
 namespace misa77
 {
-    namespace default_detail
+    namespace light_medium_detail
     {
         using namespace light;
 
@@ -64,18 +64,18 @@ namespace misa77
         // When you've gone `p` hashtab searches without a match, advance the pointer by `p >>
         // skip_shift`
         constexpr uint64_t skip_shift = 6;
-    } // namespace default_detail
+    } // namespace light_medium_detail
 
     // Returns number of bytes written to `dst`, and 0 on failure.
     // `isa_lib` is ISA-dependent.
     template <class isa_lib>
-    uint64_t default_compress_impl(const uint8_t* __restrict src,
-                                   uint64_t src_size,
-                                   uint8_t* __restrict dst,
-                                   uint64_t dst_cap)
+    uint64_t light_medium_cimpl(const uint8_t* __restrict src,
+                                uint64_t src_size,
+                                uint8_t* __restrict dst,
+                                uint64_t dst_cap)
     {
         using namespace light;
-        using namespace default_detail;
+        using namespace light_medium_detail;
 
         static_assert(max_match_len >= 32);
 
