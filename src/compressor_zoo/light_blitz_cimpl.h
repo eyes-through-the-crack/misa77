@@ -9,29 +9,27 @@
 #include "util.h"
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <cstring>
 #include <vector>
 
 namespace misa77
 {
-    namespace light_medium_detail
+    namespace light_blitz_detail
     {
         using namespace light;
 
         constexpr uint32_t hash_top = 16;
         constexpr uint32_t hash_siz = 1 << hash_top;
-        constexpr uint32_t hash_mul = 2654435761;
 
-        // Size of ring buffer per hash in the hashtable.
-        inline constexpr uint64_t hashtab_wid = 16;
+        constexpr uint64_t hash6_mul = 0x9E3779B185EBCA87; // 2^64 / phi
 
-        // Hash 4 bytes to an integer in `[0, 1 << (hash_top))`.
+        // Hash the low 6 bytes of an 8-byte load
         [[gnu::always_inline]]
-        inline uint32_t hash4(const uint32_t val)
+        inline uint32_t hash6(const uint64_t val)
         {
-            return (val * hash_mul) >> (32 - hash_top);
+            constexpr uint64_t mask = (uint64_t(1) << 48) - 1;
+            return uint32_t(((val & mask) * hash6_mul) >> (64 - hash_top));
         }
 
         // Assuming that rem contains top 3 bits of the token, emits bytes specifying `n`.
@@ -55,27 +53,31 @@ namespace misa77
             ++dlpos;
         }
 
-        // Don't look further ahead once you have a match `>= la_gate`
-        constexpr uint64_t la_gate = 16;
+        // Probe every other position. Not that detrimental to ratio because of back-extensions.
+        constexpr uint64_t probe_step = 2;
 
-        // Once you have match `>= la_pate`, only keep looking if you get gains
-        constexpr uint64_t la_pate = 8;
+        // Higher bar than the other modes
+        constexpr uint64_t accept_len = 9;
+        static_assert(accept_len >= min_match_len);
+
+        // We ideally want to keep literal length `<= fire_at`
+        constexpr uint64_t fire_at = 6;
 
         // When you've gone `p` hashtab searches without a match, advance the pointer by `p >>
         // skip_shift`
         constexpr uint64_t skip_shift = 6;
-    } // namespace light_medium_detail
+    } // namespace light_blitz_detail
 
     // Returns number of bytes written to `dst`, and 0 on failure.
     // `isa_lib` is ISA-dependent.
     template <class isa_lib>
-    uint64_t light_medium_cimpl(const uint8_t* __restrict src,
-                                uint64_t src_size,
-                                uint8_t* __restrict dst,
-                                uint64_t dst_cap)
+    uint64_t light_blitz_cimpl(const uint8_t* __restrict src,
+                               uint64_t src_size,
+                               uint8_t* __restrict dst,
+                               uint64_t dst_cap)
     {
         using namespace light;
-        using namespace light_medium_detail;
+        using namespace light_blitz_detail;
 
         static_assert(max_match_len >= 32);
 
@@ -119,8 +121,12 @@ namespace misa77
 
         uint64_t miss_run = 0;
 
-        std::vector<std::array<uint16_t, hashtab_wid>> hashtab(hash_siz);
-        std::vector<uint8_t> hashtab_idx(hash_siz);
+        // Single-slot table (insertion stays per-byte unlike probes)
+        std::vector<uint16_t> hashtab(hash_siz);
+
+        // Last remembered match
+        uint64_t cand_pos = 0, cand_len = 0, cand_lst = 0;
+
         while (pos + max_match_len <= match_end_limit)
         {
             // Reduce branch misses, `batch = 8` performs well empirically
@@ -129,80 +135,84 @@ namespace misa77
             {
 #pragma GCC unroll batch
                 for (uint64_t i = 0; i < batch; i++)
-                {
-                    uint32_t hsh = hash4(loadu4(src + hpos + i));
-                    hashtab[hsh][hashtab_idx[hsh]] =
-                        uint16_t(hpos + i); // We just store the lowest 2 bytes
-                    hashtab_idx[hsh] =
-                        (hashtab_idx[hsh] == hashtab_wid - 1
-                             ? uint8_t(0)
-                             : hashtab_idx[hsh] + 1); // Just cycle the pointer in the ring buffer
-                }
+                    hashtab[hash6(loadu8(src + hpos + i))] = uint16_t(hpos + i);
                 hpos += batch;
             }
-
-            uint32_t val = loadu4(src + pos);
-            uint32_t hsh = hash4(val);
 
             uint64_t lst = 0;
             uint64_t match_len = 0;
 
-            typename isa_lib::vec reg = isa_lib::loadvec(src + pos);
-
             if (pos > hashtab_lag) [[likely]]
             {
-// MLP
-#pragma GCC unroll hashtab_wid
-                for (uint8_t i = 0; i < hashtab_wid; i++)
+                // Exact cheap filter: `lcp >= min_match_len` iff the first 4 bytes agree
+                const uint32_t val4 = loadu4(src + pos);
+                uint16_t d = uint16_t(pos - hashtab[hash6(loadu8(src + pos))] - hashtab_lag - 1);
+
+                // Guaranteed to lie within `[pos - 2^16 - hashtab_lag, pos - hashtab_lag)`
+                uint64_t ilst = (pos - max_match_len - 1 - d);
+
+                if (loadu4(src + ilst) == val4)
                 {
-                    uint16_t d = uint16_t(pos - hashtab[hsh][i] - hashtab_lag - 1);
-
-                    // Guaranteed to lie within `[pos - 2^16 - hashtab_lag, pos - hashtab_lag)`
-                    uint64_t ilst = (pos - max_match_len - 1 - d);
-
+                    typename isa_lib::vec reg = isa_lib::loadvec(src + pos);
                     typename isa_lib::vec ireg = isa_lib::loadvec(src + ilst);
-                    uint32_t imatch_len = isa_lib::lcp(reg, ireg);
-                    lst = (imatch_len > match_len ? ilst : lst);
-                    match_len = (imatch_len > match_len ? imatch_len : match_len);
+                    lst = ilst;
+                    match_len = isa_lib::lcp(reg, ireg);
                 }
             }
 
-            if (match_len >= min_match_len)
+            // We've inserted stuff into the hashtable assuming this value of `pos`, so we cannot
+            // probe it for any starting position behind this one going forward. This is
+            // important as `pos` is regressed ahead.
+            uint64_t pos_safe_bound = pos;
+
+            bool accept = (match_len >= accept_len);
+
+            uint64_t pend = pos - lit;
+
+            // Fire as soon as the next probe would overshoot `fire_at`: runs stay <= 6 and
+            // the lit field never spills into extras
+            bool fire = (pend + probe_step - 1 >= fire_at);
+
+            // We don't have an ideal match
+            if (!accept)
             {
-                for (uint64_t npos = pos + 1;
-                     npos <= pos + lookahead and npos + max_match_len <= match_end_limit and
-                     match_len < la_gate;
-                     npos++)
+                if (fire)
                 {
-                    uint64_t nlst = 0;
-                    uint64_t nmatch_len = 0;
-
-                    uint32_t val = loadu4(src + npos);
-                    uint32_t hsh = hash4(val);
-                    typename isa_lib::vec reg = isa_lib::loadvec(src + npos);
-#pragma GCC unroll hashtab_wid
-                    for (uint8_t i = 0; i < hashtab_wid; i++)
+                    // Prefer the one ending later between this position and the last remembered one
+                    if (cand_len != 0 and
+                        (match_len < min_match_len or cand_pos + cand_len >= pos + match_len))
                     {
-                        uint16_t d = uint16_t(npos - hashtab[hsh][i] - hashtab_lag - 1);
-
-                        // Guaranteed to lie within `[npos - 2^16 - hashtab_lag, npos -
-                        // hashtab_lag)`
-                        uint64_t ilst = (npos - max_match_len - 1 - d);
-
-                        typename isa_lib::vec ireg = isa_lib::loadvec(src + ilst);
-                        uint32_t imatch_len = isa_lib::lcp(reg, ireg);
-
-                        nlst = (imatch_len > nmatch_len ? ilst : nlst);
-                        nmatch_len = (imatch_len > nmatch_len ? imatch_len : nmatch_len);
+                        pos = cand_pos;
+                        lst = cand_lst;
+                        match_len = cand_len;
                     }
 
-                    bool improved = (nmatch_len > match_len);
-                    pos = (improved ? npos : pos);
-                    lst = (improved ? nlst : lst);
-                    match_len = (improved ? nmatch_len : match_len);
+                    // Note that if `accept` becomes false here, pos isn't pushed back by the above
+                    // branch
+                    accept = (match_len >= min_match_len);
+                }
+                else if (match_len >= min_match_len and
+                         (cand_len == 0 or pos + match_len >= cand_pos + cand_len))
+                {
+                    // This position becomes the new candidate
+                    cand_pos = pos;
+                    cand_len = match_len;
+                    cand_lst = lst;
+                }
+            }
 
-                    if (!improved and match_len >= la_pate)
-                        break;
+            if (accept)
+            {
+                // Extend the match backwards (note that `dis` in `(hashtab_lag, 2^16 +
+                // hashtab_lag]` holds).
+                // Extending `pos` backwards here is safe because we're not looking into the
+                // hashtable.
+                while (pos > lit and lst > 0 and match_len < max_match_len and
+                       src[pos - 1] == src[lst - 1])
+                {
+                    --pos;
+                    --lst;
+                    ++match_len;
                 }
 
                 uint64_t norm_match_len = match_len - min_match_len + 1;
@@ -230,16 +240,23 @@ namespace misa77
                 {
                     uint64_t lit_cnt = pos - lit;
                     drpos -= lit_cnt;
-                    memcpy(dst + drpos, src + lit, lit_cnt);
+
+                    // Fixed 16-byte copy ending at the old drpos; bytes below the run only clobber not-yet-written literal space. The fire rule keeps runs short, so the branch is predictable.
+                    if (lit_cnt <= 16) [[likely]]
+                        memcpy(dst + drpos + lit_cnt - 16, src + lit + lit_cnt - 16, 16);
+                    else
+                        memcpy(dst + drpos, src + lit, lit_cnt);
                 }
 
                 pos += match_len;
                 lit = pos;
+                pos = std::max(pos, pos_safe_bound);
+                cand_len = 0;
                 miss_run = 0;
             }
             else
             {
-                pos += 1 + (miss_run >> skip_shift);
+                pos += probe_step + (miss_run >> skip_shift);
                 ++miss_run;
             }
         }
